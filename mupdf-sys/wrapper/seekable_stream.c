@@ -171,12 +171,10 @@ fz_document *mupdf_open_document_from_seekable_stream(
     fz_stream *stream = NULL;
     mupdf_seekable_stream_state *stream_state = NULL;
     char callback_error[MUPDF_STREAM_ERROR_CAPACITY] = "";
-    int stream_owns_state = 0;
     bool has_callback_error = false;
     fz_var(doc);
     fz_var(stream);
     fz_var(stream_state);
-    fz_var(stream_owns_state);
     fz_var(has_callback_error);
 
     fz_try(ctx)
@@ -191,7 +189,6 @@ fz_document *mupdf_open_document_from_seekable_stream(
         mupdf_stream_clear_error(stream_state);
         stream_state->buffer = fz_malloc(ctx, buffer_size);
 
-        stream_owns_state = 1;
         stream = fz_new_stream(ctx, stream_state, mupdf_seekable_stream_next, mupdf_seekable_stream_drop);
         stream->seek = mupdf_seekable_stream_seek;
         stream_state = NULL;
@@ -208,7 +205,7 @@ fz_document *mupdf_open_document_from_seekable_stream(
     {
         has_callback_error = mupdf_stream_copy_current_error(callback_error, sizeof(callback_error), stream, stream_state);
         fz_drop_stream(ctx, stream);
-        if (!stream_owns_state && stream_state)
+        if (stream_state)
         {
             mupdf_seekable_stream_drop(ctx, stream_state);
         }
