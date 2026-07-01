@@ -29,6 +29,16 @@ void mupdf_buffer_write_bytes(fz_context *ctx, fz_buffer *buf, const unsigned ch
     TRY_CATCH_VOID(fz_append_data(ctx, buf, bytes, len));
 }
 
+fz_buffer *mupdf_buffer_from_bytes(fz_context *ctx, const unsigned char *bytes, size_t len, mupdf_error_t **errptr)
+{
+    if (!bytes && len > 0)
+    {
+        *errptr = mupdf_new_error_from_str("bytes must not be null when len is greater than zero");
+        return NULL;
+    }
+    TRY_CATCH(fz_buffer*, NULL, fz_new_buffer_from_copied_data(ctx, bytes, len));
+}
+
 fz_buffer *mupdf_buffer_from_str(fz_context *ctx, const char *s, mupdf_error_t **errptr)
 {
     TRY_CATCH(fz_buffer*, NULL, fz_new_buffer_from_copied_data(ctx, (const unsigned char *)s, strlen(s)));
