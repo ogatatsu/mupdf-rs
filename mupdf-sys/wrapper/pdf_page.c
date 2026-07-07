@@ -115,3 +115,19 @@ fz_matrix mupdf_pdf_page_obj_transform(fz_context *ctx, pdf_obj *page, mupdf_err
     }
     return ctm;
 }
+
+fz_rect mupdf_pdf_page_obj_bounds(fz_context *ctx, pdf_obj *page, mupdf_error_t **errptr)
+{
+    fz_rect bounds = fz_empty_rect;
+    fz_matrix ctm = fz_identity;
+    fz_try(ctx)
+    {
+        pdf_page_obj_transform(ctx, page, &bounds, &ctm);
+        bounds = fz_transform_rect(bounds, ctm);
+    }
+    fz_catch(ctx)
+    {
+        mupdf_save_error(ctx, errptr);
+    }
+    return bounds;
+}
