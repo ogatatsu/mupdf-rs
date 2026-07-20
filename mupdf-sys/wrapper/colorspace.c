@@ -6,6 +6,12 @@ fz_cookie *mupdf_new_cookie(fz_context *ctx, mupdf_error_t **errptr)
     TRY_CATCH(fz_cookie*, NULL, fz_malloc_struct(ctx, fz_cookie));
 }
 
+void mupdf_abort_cookie(fz_cookie *cookie)
+{
+    if (cookie)
+        cookie->abort = 1;
+}
+
 /* Colorspace */
 void mupdf_convert_color(fz_context *ctx, fz_colorspace *ss, const float *sv, fz_colorspace *ds, float *dv, fz_colorspace *is, fz_color_params params, mupdf_error_t **errptr)
 {

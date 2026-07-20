@@ -11,6 +11,38 @@ fz_pixmap *mupdf_display_list_to_pixmap(fz_context *ctx, fz_display_list *list, 
     TRY_CATCH(fz_pixmap*, NULL, fz_new_pixmap_from_display_list(ctx, list, ctm, cs, alpha));
 }
 
+fz_pixmap *mupdf_display_list_to_print_bgra_band(fz_context *ctx, fz_display_list *list, fz_matrix ctm, fz_irect band_bbox, fz_cookie *cookie, mupdf_error_t **errptr)
+{
+    fz_pixmap *pixmap = NULL;
+    fz_device *device = NULL;
+    fz_var(pixmap);
+    fz_var(device);
+    fz_try(ctx)
+    {
+        if (fz_is_empty_irect(band_bbox))
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "print band must not be empty");
+
+        pixmap = fz_new_pixmap_with_bbox(ctx, fz_device_bgr(ctx), band_bbox, NULL, 1);
+        fz_clear_pixmap_with_value(ctx, pixmap, 0xFF);
+        device = fz_new_draw_device_with_bbox(ctx, fz_identity, pixmap, &band_bbox);
+        fz_run_display_list(ctx, list, device, ctm, fz_rect_from_irect(band_bbox), cookie);
+        fz_close_device(ctx, device);
+        if (cookie && cookie->abort)
+            fz_throw(ctx, FZ_ERROR_ABORT, "print band rendering aborted");
+    }
+    fz_always(ctx)
+    {
+        fz_drop_device(ctx, device);
+    }
+    fz_catch(ctx)
+    {
+        fz_drop_pixmap(ctx, pixmap);
+        pixmap = NULL;
+        mupdf_save_error(ctx, errptr);
+    }
+    return pixmap;
+}
+
 fz_buffer *mupdf_display_list_to_svg(fz_context *ctx, fz_display_list *list, fz_matrix ctm, fz_cookie *cookie, mupdf_error_t **errptr)
 {
     fz_device *dev = NULL;

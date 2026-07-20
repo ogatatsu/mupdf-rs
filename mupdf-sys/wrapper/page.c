@@ -67,6 +67,39 @@ fz_display_list *mupdf_page_to_display_list(fz_context *ctx, fz_page *page, bool
     }
 }
 
+fz_display_list *mupdf_pdf_page_to_print_display_list(fz_context *ctx, fz_page *page, fz_cookie *cookie, mupdf_error_t **errptr)
+{
+    fz_display_list *list = NULL;
+    fz_device *device = NULL;
+    pdf_page *pdf_page = NULL;
+    fz_var(list);
+    fz_var(device);
+    fz_try(ctx)
+    {
+        pdf_page = pdf_page_from_fz_page(ctx, page);
+        if (!pdf_page)
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "print display lists require a PDF page");
+
+        list = fz_new_display_list(ctx, fz_bound_page(ctx, page));
+        device = fz_new_list_device(ctx, list);
+        pdf_run_page_with_usage(ctx, pdf_page, device, fz_identity, "Print", cookie);
+        fz_close_device(ctx, device);
+        if (cookie && cookie->abort)
+            fz_throw(ctx, FZ_ERROR_ABORT, "print display list creation aborted");
+    }
+    fz_always(ctx)
+    {
+        fz_drop_device(ctx, device);
+    }
+    fz_catch(ctx)
+    {
+        fz_drop_display_list(ctx, list);
+        list = NULL;
+        mupdf_save_error(ctx, errptr);
+    }
+    return list;
+}
+
 void mupdf_run_page(fz_context *ctx, fz_page *page, fz_device *device, fz_matrix ctm, fz_cookie *cookie, mupdf_error_t **errptr)
 {
     TRY_CATCH_VOID(fz_run_page(ctx, page, device, ctm, cookie));
