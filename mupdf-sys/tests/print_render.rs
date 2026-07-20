@@ -1,6 +1,7 @@
 use std::ffi::CStr;
 use std::ptr;
 use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
 
 use mupdf_sys::*;
 
@@ -31,7 +32,10 @@ struct TestDocument {
 
 impl TestDocument {
     fn open() -> Self {
-        let bytes = print_semantics_pdf();
+        Self::open_bytes(print_semantics_pdf())
+    }
+
+    fn open_bytes(bytes: Vec<u8>) -> Self {
         let context = unsafe { mupdf_new_base_context() };
         assert!(!context.is_null(), "MuPDF context should be created");
 
@@ -455,37 +459,90 @@ fn print_band_preserves_nonzero_bounds_and_opaque_white_background() {
 }
 
 #[test]
-fn abort_cookie_can_be_signaled_from_another_thread_without_returning_partial_output() {
+fn abort_cookie_interrupts_active_display_list_render_without_returning_partial_pixmap() {
     let _lock = CONTEXT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let document = TestDocument::open();
+    let document = TestDocument::open_bytes(long_running_print_pdf());
+    let list = document
+        .print_display_list(ptr::null_mut())
+        .expect("long-running print display list should be created");
     let cookie = document.new_cookie();
     let barrier = Arc::new(Barrier::new(2));
     let cookie_address = cookie.pointer as usize;
-    std::thread::scope(|scope| {
+    let (render_result, aborted_during_render) = std::thread::scope(|scope| {
         let abort_barrier = Arc::clone(&barrier);
-        scope.spawn(move || {
+        let abort_thread = scope.spawn(move || {
             abort_barrier.wait();
-            // SAFETY: The cookie allocation remains alive until this scoped
-            // thread joins, and MuPDF permits abort to be set by another thread.
-            unsafe {
-                mupdf_abort_cookie(cookie_address as *mut fz_cookie);
-            }
+            abort_after_render_progress(cookie_address)
         });
         barrier.wait();
+        let render_result = document.render_band(
+            &list,
+            fz_irect {
+                x0: 0,
+                y0: 0,
+                x1: 100,
+                y1: 100,
+            },
+            cookie.pointer,
+        );
+        let aborted_during_render = abort_thread
+            .join()
+            .expect("abort thread should finish without panicking");
+        (render_result, aborted_during_render)
     });
 
+    assert!(
+        aborted_during_render,
+        "abort thread should observe progress from an active display-list run"
+    );
     assert_eq!(unsafe { (*cookie.pointer).abort }, 1);
-    let error = document
-        .print_display_list(cookie.pointer)
-        .expect_err("an aborted print list should not be returned");
+    let (final_progress, progress_max) = cookie_progress(cookie.pointer);
+    assert!(
+        final_progress > 0 && (final_progress as usize) < progress_max,
+        "aborted run should stop before completing the display list: \
+         progress={final_progress}, progress_max={progress_max}"
+    );
+    let error = render_result.expect_err("an aborted print band should not be returned");
     assert_eq!(error.kind, FZ_ERROR_ABORT);
     assert!(
         error.message.contains("aborted"),
         "unexpected abort error: {}",
         error.message
     );
+}
+
+fn abort_after_render_progress(cookie_address: usize) -> bool {
+    let cookie = cookie_address as *mut fz_cookie;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (progress, progress_max) = cookie_progress(cookie);
+        if progress > 0 && (progress as usize) < progress_max {
+            // SAFETY: Incomplete non-zero progress identifies an active
+            // fz_run_display_list call, and the cookie remains alive until join.
+            unsafe {
+                mupdf_abort_cookie(cookie);
+            }
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::hint::spin_loop();
+        std::thread::yield_now();
+    }
+}
+
+fn cookie_progress(cookie: *const fz_cookie) -> (i32, usize) {
+    // SAFETY: Callers keep the cookie allocation alive. MuPDF documents these
+    // fields as its unsynchronized cross-thread progress communication API.
+    unsafe {
+        (
+            ptr::read_volatile(ptr::addr_of!((*cookie).progress)),
+            ptr::read_volatile(ptr::addr_of!((*cookie).progress_max)),
+        )
+    }
 }
 
 #[test]
@@ -633,6 +690,42 @@ fn print_semantics_pdf() -> Vec<u8> {
     }
     pdf.extend_from_slice(
         format!("trailer\n<< /Root 1 0 R /Size 14 >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+fn long_running_print_pdf() -> Vec<u8> {
+    const DRAW_COMMAND_COUNT: usize = 200_000;
+
+    let mut contents = Vec::with_capacity(DRAW_COMMAND_COUNT * 22);
+    contents.extend_from_slice(b"0 0 1 rg\n");
+    for _ in 0..DRAW_COMMAND_COUNT {
+        contents.extend_from_slice(b"0 0 100 100 re f\n");
+    }
+
+    let mut pdf = b"%PDF-1.7\n%\x80\x80\x80\x80\n".to_vec();
+    let mut offsets = Vec::new();
+    push_pdf_object(&mut pdf, &mut offsets, b"<< /Type /Catalog /Pages 2 0 R >>");
+    push_pdf_object(
+        &mut pdf,
+        &mut offsets,
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
+    push_pdf_object(
+        &mut pdf,
+        &mut offsets,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>",
+    );
+    push_pdf_object(&mut pdf, &mut offsets, &pdf_stream("", &contents));
+
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Root 1 0 R /Size 5 >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
     );
     pdf
 }
