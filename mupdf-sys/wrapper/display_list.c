@@ -43,6 +43,80 @@ fz_pixmap *mupdf_display_list_to_print_bgra_band(fz_context *ctx, fz_display_lis
     return pixmap;
 }
 
+typedef enum mupdf_print_raster_format
+{
+    mupdf_print_raster_format_bgrx32 = 0,
+    mupdf_print_raster_format_gray8 = 1
+} mupdf_print_raster_format;
+
+void mupdf_display_list_render_print_band_into(fz_context *ctx, fz_display_list *list, fz_matrix ctm, fz_irect band_bbox, mupdf_print_raster_format raster_format, unsigned char *samples, size_t samples_len, int stride, fz_cookie *cookie, mupdf_error_t **errptr)
+{
+    fz_pixmap *pixmap = NULL;
+    fz_device *device = NULL;
+    fz_colorspace *colorspace = NULL;
+    int alpha = 0;
+    int components = 0;
+    int width;
+    int height;
+    size_t required_len;
+    fz_var(pixmap);
+    fz_var(device);
+    fz_try(ctx)
+    {
+        if (list == NULL)
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "print display list must not be null");
+        if (samples == NULL)
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "print band samples must not be null");
+        if (fz_is_empty_irect(band_bbox))
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "print band must not be empty");
+
+        width = fz_irect_width(band_bbox);
+        height = fz_irect_height(band_bbox);
+        switch (raster_format)
+        {
+        case mupdf_print_raster_format_bgrx32:
+            colorspace = fz_device_bgr(ctx);
+            alpha = 1;
+            components = 4;
+            break;
+        case mupdf_print_raster_format_gray8:
+            colorspace = fz_device_gray(ctx);
+            alpha = 0;
+            components = 1;
+            break;
+        default:
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "unsupported print raster format %d", raster_format);
+        }
+        if (width > INT_MAX / components || stride < width * components)
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "print band stride is too small");
+        if ((size_t)stride > SIZE_MAX / (size_t)height)
+            fz_throw(ctx, FZ_ERROR_LIMIT, "print band storage is too large");
+        required_len = (size_t)stride * (size_t)height;
+        if (samples_len < required_len)
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "print band storage is too small");
+
+        memset(samples, 0xFF, required_len);
+        pixmap = fz_new_pixmap_with_data(ctx, colorspace, width, height, NULL, alpha, stride, samples);
+        pixmap->x = band_bbox.x0;
+        pixmap->y = band_bbox.y0;
+        fz_clear_pixmap_with_value(ctx, pixmap, 0xFF);
+        device = fz_new_draw_device_with_bbox(ctx, fz_identity, pixmap, &band_bbox);
+        fz_run_display_list(ctx, list, device, ctm, fz_rect_from_irect(band_bbox), cookie);
+        fz_close_device(ctx, device);
+        if (cookie && cookie->abort)
+            fz_throw(ctx, FZ_ERROR_ABORT, "print band rendering aborted");
+    }
+    fz_always(ctx)
+    {
+        fz_drop_device(ctx, device);
+        fz_drop_pixmap(ctx, pixmap);
+    }
+    fz_catch(ctx)
+    {
+        mupdf_save_error(ctx, errptr);
+    }
+}
+
 fz_buffer *mupdf_display_list_to_svg(fz_context *ctx, fz_display_list *list, fz_matrix ctm, fz_cookie *cookie, mupdf_error_t **errptr)
 {
     fz_device *dev = NULL;

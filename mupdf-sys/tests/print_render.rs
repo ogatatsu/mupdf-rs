@@ -14,6 +14,8 @@ const IDENTITY: fz_matrix = fz_matrix {
     e: 0.0,
     f: 0.0,
 };
+const PRINT_RASTER_FORMAT_BGRX32: i32 = 0;
+const PRINT_RASTER_FORMAT_GRAY8: i32 = 1;
 
 static CONTEXT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -98,6 +100,31 @@ impl TestDocument {
         .map(|pointer| OwnedPixmap {
             context: self.context,
             pointer,
+        })
+    }
+
+    fn render_band_into(
+        &self,
+        list: &OwnedDisplayList,
+        bounds: fz_irect,
+        raster_format: i32,
+        samples: &mut [u8],
+        stride: i32,
+        cookie: *mut fz_cookie,
+    ) -> Result<(), MuPdfError> {
+        call_void(|error| unsafe {
+            mupdf_display_list_render_print_band_into(
+                self.context,
+                list.pointer,
+                IDENTITY,
+                bounds,
+                raster_format,
+                samples.as_mut_ptr(),
+                samples.len(),
+                stride,
+                cookie,
+                error,
+            )
         })
     }
 
@@ -459,6 +486,155 @@ fn print_band_preserves_nonzero_bounds_and_opaque_white_background() {
 }
 
 #[test]
+fn external_bgrx_print_band_preserves_color_and_white_background() {
+    let _lock = CONTEXT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let document = TestDocument::open();
+    let list = document
+        .print_display_list(ptr::null_mut())
+        .expect("print display list should be created");
+    let bounds = fz_irect {
+        x0: 0,
+        y0: 0,
+        x1: 100,
+        y1: 100,
+    };
+    let stride = 100 * 4;
+    let mut samples = vec![0; stride * 100];
+
+    document
+        .render_band_into(
+            &list,
+            bounds,
+            PRINT_RASTER_FORMAT_BGRX32,
+            &mut samples,
+            stride as i32,
+            ptr::null_mut(),
+        )
+        .expect("external BGRX print band should render");
+
+    assert_eq!(bgrx_pixel(&samples, stride, 75, 75), [255, 0, 0, 255]);
+    assert_eq!(bgrx_pixel(&samples, stride, 25, 75), [255, 255, 255, 255]);
+}
+
+#[test]
+fn external_gray_print_band_supports_padded_stride_without_writing_outside_storage() {
+    let _lock = CONTEXT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let document = TestDocument::open();
+    let list = document
+        .print_display_list(ptr::null_mut())
+        .expect("print display list should be created");
+    let bounds = fz_irect {
+        x0: 0,
+        y0: 50,
+        x1: 99,
+        y1: 100,
+    };
+    let stride = 100usize;
+    let samples_len = stride * 50;
+    let guard_len = 32usize;
+    let mut guarded = vec![0xA5; guard_len + samples_len + guard_len];
+
+    document
+        .render_band_into(
+            &list,
+            bounds,
+            PRINT_RASTER_FORMAT_GRAY8,
+            &mut guarded[guard_len..guard_len + samples_len],
+            stride as i32,
+            ptr::null_mut(),
+        )
+        .expect("external Gray8 print band should render");
+
+    assert!(guarded[..guard_len].iter().all(|sample| *sample == 0xA5));
+    assert!(guarded[guard_len + samples_len..]
+        .iter()
+        .all(|sample| *sample == 0xA5));
+    let samples = &guarded[guard_len..guard_len + samples_len];
+    assert_eq!(gray_pixel(samples, stride, 25, 25), 255);
+    assert!(gray_pixel(samples, stride, 75, 25) < 255);
+    assert_eq!(samples[stride - 1], 255, "row padding should be cleared");
+}
+
+#[test]
+fn external_print_band_rejects_short_storage() {
+    let _lock = CONTEXT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let document = TestDocument::open();
+    let list = document
+        .print_display_list(ptr::null_mut())
+        .expect("print display list should be created");
+    let mut samples = vec![0; 399];
+
+    let error = document
+        .render_band_into(
+            &list,
+            fz_irect {
+                x0: 0,
+                y0: 0,
+                x1: 10,
+                y1: 10,
+            },
+            PRINT_RASTER_FORMAT_BGRX32,
+            &mut samples,
+            40,
+            ptr::null_mut(),
+        )
+        .expect_err("short external storage should be rejected");
+
+    assert_eq!(error.kind, FZ_ERROR_ARGUMENT);
+}
+
+#[test]
+fn aborted_cookie_rejects_external_print_band() {
+    let _lock = CONTEXT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let document = TestDocument::open();
+    let list = document
+        .print_display_list(ptr::null_mut())
+        .expect("print display list should be created");
+    let cookie = document.new_cookie();
+    unsafe {
+        mupdf_abort_cookie(cookie.pointer);
+    }
+    let mut samples = vec![0; 100 * 100 * 4];
+
+    let error = document
+        .render_band_into(
+            &list,
+            fz_irect {
+                x0: 0,
+                y0: 0,
+                x1: 100,
+                y1: 100,
+            },
+            PRINT_RASTER_FORMAT_BGRX32,
+            &mut samples,
+            400,
+            cookie.pointer,
+        )
+        .expect_err("an aborted external print band should not be accepted");
+
+    assert_eq!(error.kind, FZ_ERROR_ABORT);
+}
+
+fn bgrx_pixel(samples: &[u8], stride: usize, x: usize, y: usize) -> [u8; 4] {
+    let offset = y * stride + x * 4;
+    samples[offset..offset + 4]
+        .try_into()
+        .expect("BGRX pixel should contain four components")
+}
+
+fn gray_pixel(samples: &[u8], stride: usize, x: usize, y: usize) -> u8 {
+    samples[y * stride + x]
+}
+
+#[test]
 fn abort_cookie_interrupts_active_display_list_render_without_returning_partial_pixmap() {
     let _lock = CONTEXT_LOCK
         .lock()
@@ -587,6 +763,16 @@ fn call_ptr<T>(call: impl FnOnce(*mut *mut mupdf_error_t) -> *mut T) -> Result<*
         });
     }
     Ok(pointer)
+}
+
+fn call_void(call: impl FnOnce(*mut *mut mupdf_error_t)) -> Result<(), MuPdfError> {
+    let mut error = ptr::null_mut();
+    call(&mut error);
+    if let Some(error) = ptr::NonNull::new(error) {
+        Err(unsafe { take_error(error.as_ptr()) })
+    } else {
+        Ok(())
+    }
 }
 
 unsafe fn take_error(error: *mut mupdf_error_t) -> MuPdfError {
