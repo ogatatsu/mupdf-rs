@@ -67,6 +67,35 @@ fz_display_list *mupdf_page_to_display_list(fz_context *ctx, fz_page *page, bool
     }
 }
 
+fz_display_list *mupdf_pdf_page_to_print_display_list(fz_context *ctx, fz_page *page, mupdf_error_t **errptr)
+{
+    fz_display_list *list = NULL;
+    fz_device *dev = NULL;
+    fz_var(list);
+    fz_var(dev);
+    fz_try(ctx)
+    {
+        pdf_page *pdf = pdf_page_from_fz_page(ctx, page);
+        if (!pdf)
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "Printing requires a PDF page");
+        list = fz_new_display_list(ctx, fz_bound_page(ctx, page));
+        dev = fz_new_list_device(ctx, list);
+        pdf_run_page_with_usage(ctx, pdf, dev, fz_identity, "Print", NULL);
+        fz_close_device(ctx, dev);
+    }
+    fz_always(ctx)
+    {
+        fz_drop_device(ctx, dev);
+    }
+    fz_catch(ctx)
+    {
+        fz_drop_display_list(ctx, list);
+        list = NULL;
+        mupdf_save_error(ctx, errptr);
+    }
+    return list;
+}
+
 void mupdf_run_page(fz_context *ctx, fz_page *page, fz_device *device, fz_matrix ctm, fz_cookie *cookie, mupdf_error_t **errptr)
 {
     TRY_CATCH_VOID(fz_run_page(ctx, page, device, ctm, cookie));
